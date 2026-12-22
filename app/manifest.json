@@ -1,0 +1,7 @@
+{
+  "versionCode": 4,
+  "versionName": "1.3.0",
+  "sha256": "ce2793c2fe722d6be331d94c076e7d6b62e547cf8afaa7a9b501f52bb09588c2",
+  "publishedAt": "2026-12-22T00:29:00Z",
+  "notes": "Song search: type a song on the phone, pick a YouTube result and it plays on the PC; Spotify shortcut opens the same search in the Spotify app"
+}

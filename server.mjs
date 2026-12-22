@@ -1,0 +1,811 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, execFile } from 'node:child_process';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = path.join(__dirname, 'config.json');
+const APP_DIR = path.join(__dirname, 'app');
+const APP_APK_NAME = 'pc-remote.apk';
+const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
+const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
+const VERSION = '1.3.0';
+
+function readManifest() {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'manifest.json'), 'utf8'));
+    const versionCode = Number(data.versionCode);
+    if (!Number.isInteger(versionCode) || versionCode <= 0) return null;
+    return {
+      versionCode,
+      versionName: String(data.versionName || ''),
+      notes: String(data.notes || ''),
+      sha256: String(data.sha256 || ''),
+      publishedAt: String(data.publishedAt || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function latestApp() {
+  const manifest = readManifest();
+  if (!manifest) return { ok: true, available: false };
+  let size = 0;
+  try { size = fs.statSync(path.join(APP_DIR, APP_APK_NAME)).size; } catch { return { ok: true, available: false }; }
+  return { ok: true, available: true, ...manifest, size, url: '/api/app/download' };
+}
+
+function loadConfig() {
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+  let changed = false;
+  if (!cfg.port) { cfg.port = 8787; changed = true; }
+  if (!cfg.token || String(cfg.token).length < 6) {
+    cfg.token = crypto.randomBytes(4).toString('hex');
+    changed = true;
+  }
+  if (changed) {
+    try { fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2)); } catch (error) { console.error('Could not write config.json:', error.message); }
+  }
+  return cfg;
+}
+
+const config = loadConfig();
+const TOKEN = String(config.token);
+const PORT = Number(config.port) || 8787;
+
+const PROTECTED = new Set([
+  'node', 'explorer', 'dwm', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'smss', 'system',
+  'registry', 'memcompression', 'fontdrvhost', 'sihost', 'taskhostw', 'ctfmon', 'searchhost',
+  'startmenuexperiencehost', 'shellexperiencehost', 'runtimebroker', 'textinputhost', 'lockapp',
+]);
+
+const QUICK_TARGETS = [
+  { key: 'notepad', name: 'Notepad', target: 'notepad.exe' },
+  { key: 'calc', name: 'Calculator', target: 'calc.exe' },
+  { key: 'explorer', name: 'File Explorer', target: 'explorer.exe' },
+  { key: 'terminal', name: 'Command Prompt', target: 'cmd.exe' },
+  { key: 'powershell', name: 'PowerShell', target: 'powershell.exe' },
+  { key: 'taskmgr', name: 'Task Manager', target: 'taskmgr.exe' },
+  { key: 'settings', name: 'Windows Settings', target: 'ms-settings:' },
+  { key: 'code', name: 'Visual Studio Code', target: path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe') },
+  { key: 'spotify', name: 'Spotify', target: path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe' ) },
+];
+
+function findChrome() {
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ];
+  return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
+}
+const CHROME = findChrome();
+
+const b64 = (value) => Buffer.from(String(value), 'utf8').toString('base64');
+const fromB64 = (encoded) => `([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')))`;
+const idFor = (target) => crypto.createHash('sha1').update(String(target).toLowerCase()).digest('hex').slice(0, 10);
+
+function ps(script, timeout = 20000) {
+  return new Promise((resolve) => {
+    const full = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${script}`;
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', full], {
+      timeout,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const errText = String(stderr || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop() || '';
+      resolve({ ok: !error, stdout: String(stdout || '').trim(), error: error ? (errText || error.message) : '' });
+    });
+  });
+}
+
+function friendlyError(text) {
+  return String(text || 'Command failed').replace(/^.*Exception:\s*/i, '').slice(0, 300);
+}
+
+function runExe(file, args, timeout = 10000) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout, windowsHide: true }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim(), error: error ? (String(stderr || '').trim() || error.message) : '' });
+    });
+  });
+}
+
+async function launchTarget(target) {
+  const t = String(target || '').trim();
+  if (!t || t.length > 600) return { ok: false, error: 'Invalid app target' };
+  const script = `$ErrorActionPreference='Stop'; Start-Process -FilePath ${fromB64(b64(t))}; Write-Output 'ok'`;
+  const result = await ps(script, 12000);
+  if (!result.ok) return { ok: false, error: friendlyError(result.error) };
+  return { ok: true };
+}
+
+let registry = new Map();
+
+function buildRegistry() {
+  const map = new Map();
+  const quick = [];
+  const addQuick = (key, name, target, exists = true) => {
+    if (!exists) return;
+    const id = `q-${key}`;
+    map.set(id, { id, name, target, quick: true });
+    quick.push({ id, name });
+  };
+  addQuick('chrome', 'Google Chrome', CHROME || 'chrome.exe', Boolean(CHROME));
+  for (const item of QUICK_TARGETS) {
+    const exists = item.key === 'code' || item.key === 'spotify' ? fs.existsSync(item.target) : true;
+    addQuick(item.key, item.name, item.target, exists);
+  }
+
+  const roots = [
+    process.env.ProgramData ? path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs') : null,
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs') : null,
+  ].filter((root) => root && fs.existsSync(root));
+
+  const seen = new Set();
+  const apps = [];
+  const walk = (dir, group, depth) => {
+    if (depth > 6) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const nextGroup = depth === 0 ? entry.name : group;
+        walk(full, nextGroup, depth + 1);
+      } else if (entry.isFile() && /\.lnk$/i.test(entry.name)) {
+        const name = entry.name.replace(/\.lnk$/i, '').trim();
+        if (!name || /^uninstall/i.test(name) || /uninstall/i.test(name)) continue;
+        const dedupe = name.toLowerCase();
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        const id = `a-${idFor(full)}`;
+        map.set(id, { id, name, target: full, quick: false });
+        apps.push({ id, name, subtitle: group || 'Start Menu' });
+      }
+    }
+  };
+  for (const root of roots) walk(root, null, 0);
+  apps.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  registry = map;
+  return { quick, apps };
+}
+
+async function listProcesses() {
+  const script = `
+$items = @(Get-Process | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle.Trim() -ne '' } |
+  Sort-Object ProcessName |
+  ForEach-Object { [pscustomobject]@{ pid = $_.Id; name = $_.ProcessName; title = $_.MainWindowTitle.Trim() } })
+ConvertTo-Json -InputObject $items -Compress -Depth 3`;
+  const result = await ps(script, 15000);
+  if (!result.ok) return { ok: false, error: friendlyError(result.error) };
+  let parsed = [];
+  try { parsed = JSON.parse(result.stdout || '[]'); } catch { parsed = []; }
+  if (!Array.isArray(parsed)) parsed = [parsed];
+  const processes = parsed
+    .filter((p) => p && typeof p.title === 'string' && p.title.length > 0 && !PROTECTED.has(String(p.name).toLowerCase()))
+    .map((p) => ({ pid: Number(p.pid), name: String(p.name), title: String(p.title).slice(0, 200) }));
+  return { ok: true, processes };
+}
+
+async function chromeRunning() {
+  const result = await runExe('tasklist.exe', ['/FI', 'IMAGENAME eq chrome.exe', '/NH', '/FO', 'CSV'], 5000);
+  return result.ok && /chrome\.exe/i.test(result.stdout);
+}
+
+async function closeTarget(body) {
+  let name = '';
+  let pid = Number(body.pid) || 0;
+  if (pid > 0) {
+    if (pid === process.pid) return { ok: false, error: 'That is the PC agent itself' };
+    const lookup = await ps(`$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.ProcessName } else { '' }`, 8000);
+    name = (lookup.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || '';
+    if (!name) return { ok: false, error: 'Process is no longer running' };
+  } else {
+    name = String(body.name || '').trim().replace(/\.exe$/i, '');
+    if (!name || !/^[A-Za-z0-9 ._\-]+$/.test(name)) return { ok: false, error: 'Invalid process name' };
+  }
+  if (PROTECTED.has(name.toLowerCase())) return { ok: false, error: `${name} is protected and cannot be closed from here` };
+  if (pid > 0 && body.force !== true) {
+    // Post WM_CLOSE to the window itself: this closes UWP apps (Calculator, Settings) and
+    // classic apps the same way clicking the X would, instead of killing a shared host process.
+    const script = `$ErrorActionPreference='Stop'; $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.CloseMainWindow()) { Write-Output 'CLOSED' } else { Write-Output 'NOWINDOW' }`;
+    const closed = await ps(script, 8000);
+    if (!closed.ok) return { ok: false, error: friendlyError(closed.error) };
+    if (closed.stdout.includes('CLOSED')) return { ok: true };
+  }
+  const args = pid > 0 ? ['/PID', String(pid), '/T'] : ['/IM', `${name}.exe`, '/T'];
+  if (body.force === true) args.push('/F');
+  const result = await runExe('taskkill.exe', args, 10000);
+  if (!result.ok) {
+    const message = result.error || result.stdout;
+    return { ok: false, error: /not found|no running/i.test(message) ? 'Process is no longer running' : message.slice(0, 300) };
+  }
+  return { ok: true };
+}
+
+async function chromeNewTab() {
+  if (!CHROME) return { ok: false, error: 'Google Chrome was not found on this PC' };
+  const script = `
+$ErrorActionPreference='Stop'
+$ws = New-Object -ComObject WScript.Shell
+$p = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($p) {
+  $activated = $ws.AppActivate($p.Id)
+  Start-Sleep -Milliseconds 350
+  if ($activated) { $ws.SendKeys('^t'); Write-Output 'tab' } else { Write-Output 'activate-failed' }
+} else {
+  Start-Process -FilePath ${fromB64(b64(CHROME))}
+  Write-Output 'launched'
+}`;
+  const result = await ps(script, 15000);
+  if (!result.ok) return { ok: false, error: friendlyError(result.error) };
+  if (result.stdout.includes('activate-failed')) return { ok: false, error: 'Could not bring the Chrome window to the front' };
+  return { ok: true, mode: result.stdout.includes('launched') ? 'launched' : 'tab' };
+}
+
+async function chromeOpenUrl(rawUrl) {
+  if (!CHROME) return { ok: false, error: 'Google Chrome was not found on this PC' };
+  let candidate = String(rawUrl || '').trim();
+  if (!candidate) return { ok: false, error: 'Enter a URL first' };
+  if (candidate.length > 2000) return { ok: false, error: 'URL is too long' };
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) && !/^about:/i.test(candidate)) candidate = `https://${candidate}`;
+  let parsed;
+  try { parsed = new URL(candidate); } catch { return { ok: false, error: 'That does not look like a valid URL' }; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false, error: 'Only http and https URLs are supported' };
+  const script = `$ErrorActionPreference='Stop'; Start-Process -FilePath ${fromB64(b64(CHROME))} -ArgumentList @(${fromB64(b64(parsed.toString()))}); Write-Output 'ok'`;
+  const result = await ps(script, 15000);
+  if (!result.ok) return { ok: false, error: friendlyError(result.error) };
+  return { ok: true };
+}
+
+// ---- Remote mouse / keyboard / media keys ----
+// A single long-lived PowerShell process compiles the Win32 P/Invoke shim once and then
+// executes one-line commands from stdin, so moves and clicks stay low-latency.
+let inputProc = null;
+let inputReady = false;
+let inputPending = [];
+
+function startInputHelper() {
+  if (inputProc && inputProc.exitCode === null) return inputProc;
+  inputReady = false;
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', INPUT_HELPER], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  inputProc = child;
+  child.stdin.on('error', () => {});
+  if (child.stdout) {
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      for (const raw of String(chunk).split(/\r?\n/)) {
+        const text = raw.trim();
+        if (!text) continue;
+        if (text === 'READY' && !inputReady) {
+          inputReady = true;
+          log('input helper ready');
+          const queued = inputPending;
+          inputPending = [];
+          for (const cmd of queued) { try { child.stdin.write(cmd + '\n'); } catch {} }
+        } else if (text.startsWith('ERR')) {
+          log(`input helper: ${text.slice(0, 200)}`);
+        }
+      }
+    });
+  }
+  if (child.stderr) {
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      const text = String(chunk).trim();
+      if (text) log(`input helper stderr: ${text.slice(0, 200)}`);
+    });
+  }
+  child.on('exit', (code) => {
+    if (inputProc === child) { inputProc = null; inputReady = false; }
+    log(`input helper exited (${code})`);
+  });
+  return child;
+}
+
+function sendInput(lines) {
+  const payload = Array.isArray(lines) ? lines.join('\n') : String(lines);
+  if (!payload) return true;
+  const child = startInputHelper();
+  if (inputReady) {
+    try { child.stdin.write(payload + '\n'); return true; } catch { return false; }
+  }
+  // Helper is still compiling; hold a short queue so the first clicks aren't lost.
+  if (inputPending.length < 300) inputPending.push(payload);
+  return true;
+}
+
+const MOUSE_BUTTONS = {
+  left: { down: 'ldown', up: 'lup' },
+  right: { down: 'rdown', up: 'rup' },
+  middle: { down: 'mdown', up: 'mup' },
+};
+
+const KEY_VK = {
+  ENTER: '0D', RETURN: '0D', BACKSPACE: '08', TAB: '09', ESC: '1B', ESCAPE: '1B', SPACE: '20',
+  DELETE: '2E', DEL: '2E', INSERT: '2D', HOME: '24', END: '23', PAGEUP: '21', PAGEDOWN: '22',
+  LEFT: '25', UP: '26', RIGHT: '27', DOWN: '28', PRINTSCREEN: '2C', WIN: '5B',
+};
+for (let i = 1; i <= 12; i += 1) KEY_VK[`F${i}`] = (0x6F + i).toString(16).toUpperCase().padStart(2, '0');
+for (let c = 65; c <= 90; c += 1) KEY_VK[String.fromCharCode(c)] = c.toString(16).toUpperCase().padStart(2, '0');
+for (let d = 0; d <= 9; d += 1) KEY_VK[String(d)] = (0x30 + d).toString(16).toUpperCase().padStart(2, '0');
+
+const MEDIA_VK = {
+  playpause: 'B3', next: 'B0', prev: 'B1', stop: 'B2', mute: 'AD', voldown: 'AE', volup: 'AF',
+};
+
+const INPUT_MODS = new Set(['ctrl', 'shift', 'alt', 'win']);
+
+function inputMouse(body) {
+  const type = String(body.type || '');
+  if (type === 'move') {
+    const dx = Math.round(Number(body.dx) || 0);
+    const dy = Math.round(Number(body.dy) || 0);
+    if (!dx && !dy) return { ok: true };
+    if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return { ok: false, error: 'Move is too large' };
+    sendInput(`M ${dx} ${dy}`);
+    return { ok: true };
+  }
+  if (type === 'click') {
+    const btn = MOUSE_BUTTONS[String(body.button || 'left')];
+    if (!btn) return { ok: false, error: 'Unknown mouse button' };
+    const count = Math.min(Math.max(Math.round(Number(body.count) || 1), 1), 3);
+    const lines = [];
+    for (let i = 0; i < count; i += 1) lines.push(`B ${btn.down}`, `B ${btn.up}`);
+    sendInput(lines);
+    return { ok: true };
+  }
+  if (type === 'down' || type === 'up') {
+    const btn = MOUSE_BUTTONS[String(body.button || 'left')];
+    if (!btn) return { ok: false, error: 'Unknown mouse button' };
+    sendInput(`B ${type === 'down' ? btn.down : btn.up}`);
+    return { ok: true };
+  }
+  if (type === 'scroll') {
+    const amount = Number(body.amount) || 0;
+    if (!amount) return { ok: true };
+    const notches = Math.min(Math.max(amount, -15), 15);
+    sendInput(`W ${Math.round(notches * 120)}`);
+    return { ok: true };
+  }
+  return { ok: false, error: 'Unknown mouse action' };
+}
+
+function inputKey(body) {
+  const type = String(body.type || '');
+  if (type === 'text') {
+    const text = String(body.text ?? '');
+    if (!text) return { ok: false, error: 'Nothing to type' };
+    if (text.length > 2000) return { ok: false, error: 'Text is too long (max 2000 characters)' };
+    sendInput(`T ${Buffer.from(text, 'utf8').toString('base64')}`);
+    return { ok: true };
+  }
+  if (type === 'key') {
+    const vk = KEY_VK[String(body.key || '').toUpperCase()];
+    if (!vk) return { ok: false, error: 'Unknown key' };
+    const mods = (Array.isArray(body.mods) ? body.mods : []).map((m) => String(m).toLowerCase()).filter((m) => INPUT_MODS.has(m));
+    sendInput(mods.length ? `K ${vk} ${mods.join(' ')}` : `K ${vk}`);
+    return { ok: true };
+  }
+  return { ok: false, error: 'Unknown key action' };
+}
+
+function mediaAction(action) {
+  const vk = MEDIA_VK[String(action || '').toLowerCase()];
+  if (!vk) return { ok: false, error: 'Unknown media action' };
+  sendInput(`K ${vk}`);
+  return { ok: true };
+}
+
+const YT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const MUSIC_LIMIT = 12;
+
+async function youtubeSearch(rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!query) return { ok: false, error: 'Type a song name first' };
+  if (query.length > 200) return { ok: false, error: 'Search is too long (max 200 characters)' };
+  const target = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  let html = '';
+  try {
+    const res = await fetch(target, {
+      headers: { 'user-agent': YT_UA, 'accept-language': 'en-US,en;q=0.9', cookie: 'CONSENT=YES+; SOCS=CAI' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, error: `YouTube answered with HTTP ${res.status}` };
+    html = await res.text();
+  } catch (error) {
+    return { ok: false, error: error.name === 'AbortError' ? 'YouTube search timed out' : 'Could not reach YouTube from the PC' };
+  } finally {
+    clearTimeout(timer);
+  }
+  const marker = 'var ytInitialData = ';
+  const start = html.indexOf(marker);
+  const end = start >= 0 ? html.indexOf(';</script>', start) : -1;
+  if (start < 0 || end < 0) return { ok: false, error: 'YouTube returned an unexpected page' };
+  let data;
+  try { data = JSON.parse(html.slice(start + marker.length, end)); } catch { return { ok: false, error: 'Could not read YouTube results' }; }
+  const results = [];
+  const seen = new Set();
+  const walk = (node) => {
+    if (!node || typeof node !== 'object' || results.length >= MUSIC_LIMIT) return;
+    if (Array.isArray(node)) {
+      for (const item of node) { walk(item); if (results.length >= MUSIC_LIMIT) return; }
+      return;
+    }
+    if (node.videoRenderer) {
+      const v = node.videoRenderer;
+      const id = String(v.videoId || '');
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        const title = (v.title?.runs || []).map((run) => run.text).join('') || String(v.title?.simpleText || '');
+        const channel = v.ownerText?.runs?.[0]?.text || v.longBylineText?.runs?.[0]?.text || '';
+        const live = (v.badges || []).some((badge) => /LIVE/i.test(String(badge?.metadataBadgeRenderer?.style || '')));
+        const duration = String(v.lengthText?.simpleText || (live ? 'LIVE' : ''));
+        const views = String(v.viewCountText?.simpleText || v.shortViewCountText?.simpleText || '');
+        if (title) {
+          results.push({
+            id,
+            title: title.slice(0, 160),
+            channel: channel.slice(0, 80),
+            duration: duration.slice(0, 16),
+            views: views.slice(0, 40),
+            url: `https://www.youtube.com/watch?v=${id}`,
+          });
+        }
+      }
+      return;
+    }
+    for (const key of Object.keys(node)) walk(node[key]);
+  };
+  walk(data);
+  if (!results.length) return { ok: false, error: 'YouTube returned no results for that search' };
+  return { ok: true, results };
+}
+
+// Active YouTube Chrome window + how many tabs it has, captured before opening the watch tab
+// so the play script can tell when the new tab has taken over (even for the same video title).
+async function youtubeWindowState() {
+  const script = `Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
+$uiaRefs = @([System.Windows.Automation.AutomationElement].Assembly.Location, [System.Windows.Automation.ControlType].Assembly.Location, [System.Windows.Rect].Assembly.Location)
+Add-Type -ReferencedAssemblies $uiaRefs -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Automation;
+public static class YtWin {
+  delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  static string TitleOf(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, sb.Capacity); return sb.ToString(); }
+  static bool IsChrome(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); try { using (var p = Process.GetProcessById((int)pid)) { return string.Equals(p.ProcessName, "chrome", StringComparison.OrdinalIgnoreCase); } } catch { return false; } }
+  static int CountTabs(IntPtr hWnd) {
+    try {
+      var root = AutomationElement.FromHandle(hWnd);
+      if (root == null) return 0;
+      double top = root.Current.BoundingRectangle.Top;
+      var items = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+      int n = 0;
+      foreach (AutomationElement el in items) { var r = el.Current.BoundingRectangle; if (!r.IsEmpty && r.Top < top + 90 && r.Height > 0) n++; }
+      return n;
+    } catch { return 0; }
+  }
+  public static string Find() {
+    IntPtr found = IntPtr.Zero;
+    string title = "";
+    EnumWindows((h, l) => {
+      if (found != IntPtr.Zero || !IsWindowVisible(h)) return true;
+      string t = TitleOf(h);
+      if (t.IndexOf("YouTube", StringComparison.OrdinalIgnoreCase) < 0 || !IsChrome(h)) return true;
+      found = h; title = t;
+      return false;
+    }, IntPtr.Zero);
+    if (found == IntPtr.Zero) return "0\\n";
+    return CountTabs(found) + "\\n" + title;
+  }
+}
+"@
+[Console]::Out.WriteLine([YtWin]::Find())`;
+  const result = await ps(script, 10000);
+  if (!result.ok) return { title: '', tabs: 0 };
+  const text = result.stdout.replace(/\r/g, '').trim();
+  const nl = text.indexOf('\n');
+  const tabs = parseInt(nl < 0 ? text : text.slice(0, nl), 10) || 0;
+  const title = nl < 0 ? '' : text.slice(nl + 1).trim();
+  return { title, tabs };
+}
+
+async function musicPlay(rawId) {
+  const id = String(rawId || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return { ok: false, error: 'Invalid video id' };
+  const url = `https://www.youtube.com/watch?v=${id}`;
+  const prev = await youtubeWindowState();
+  const opened = await chromeOpenUrl(url);
+  if (!opened.ok) return opened;
+  // Chrome pauses videos opened from outside the browser; music-play.ps1 waits for the
+  // new watch tab, brings Chrome to the front and clicks the player so playback starts.
+  const result = await new Promise((resolve) => {
+    execFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', MUSIC_PLAY_SCRIPT, '-PrevTitleB64', b64(prev.title), '-PrevTabs', String(prev.tabs), '-TimeoutMs', '18000', '-SettleMs', '3000',
+    ], { timeout: 27000, windowsHide: true }, (error, stdout) => {
+      resolve({ ok: !error, stdout: String(stdout || '').trim() });
+    });
+  });
+  const started = result.ok && result.stdout.endsWith('clicked');
+  return { ok: true, id, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
+}
+
+async function powerAction(action) {
+  switch (action) {
+    case 'lock':
+      spawn('rundll32.exe', ['user32.dll,LockWorkStation'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      return { ok: true };
+    case 'sleep': {
+      const script = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)`;
+      const result = await ps(script, 8000);
+      if (!result.ok) return { ok: false, error: friendlyError(result.error) };
+      return { ok: true };
+    }
+    case 'restart':
+    case 'shutdown': {
+      const flag = action === 'restart' ? '/r' : '/s';
+      const result = await runExe('shutdown.exe', [flag, '/t', '5', '/c', 'PC Remote request'], 8000);
+      if (!result.ok) return { ok: false, error: (result.error || result.stdout).slice(0, 300) };
+      return { ok: true };
+    }
+    case 'cancel': {
+      const result = await runExe('shutdown.exe', ['/a'], 8000);
+      if (!result.ok) return { ok: false, error: /no shutdown/i.test(result.stderr + result.error) ? 'No shutdown or restart is pending' : (result.error || result.stderr).slice(0, 300) };
+      return { ok: true };
+    }
+    case 'abort':
+      return { ok: true };
+    default:
+      return { ok: false, error: 'Unknown power action' };
+  }
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 64 * 1024) { reject(new Error('Request body too large')); req.destroy(); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) { resolve({}); return; }
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('Invalid JSON body')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function respond(res, code, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(data),
+  });
+  res.end(data);
+}
+
+function authorized(req) {
+  const given = String(req.headers['x-pc-token'] || '');
+  const a = Buffer.from(given);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function log(line) {
+  const now = new Date();
+  const stamp = now.toTimeString().slice(0, 8);
+  console.log(`[${stamp}] ${line}`);
+}
+
+const server = http.createServer(async (req, res) => {
+  const started = Date.now();
+  const url = new URL(req.url || '/', 'http://localhost');
+  const route = `${req.method} ${url.pathname}`;
+  let status = 200;
+  const reply = (code, body) => { status = code; respond(res, code, body); };
+  try {
+    if (req.method === 'GET' && url.pathname === '/ping') {
+      reply(200, { ok: true, app: 'pc-agent', version: VERSION });
+      return;
+    }
+    if (!authorized(req)) {
+      reply(401, { ok: false, error: 'Wrong pairing code' });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/app/latest') {
+      reply(200, latestApp());
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/app/download') {
+      const manifest = readManifest();
+      const file = path.join(APP_DIR, APP_APK_NAME);
+      let stat = null;
+      try { stat = fs.statSync(file); } catch {}
+      if (!manifest || !stat) { reply(404, { ok: false, error: 'No app build published' }); return; }
+      const filename = `PC-Remote-${manifest.versionName || manifest.versionCode}.apk`.replace(/[^A-Za-z0-9._-]/g, '_');
+      res.writeHead(200, {
+        'content-type': 'application/vnd.android.package-archive',
+        'content-length': String(stat.size),
+        'content-disposition': `attachment; filename="${filename}"`,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      const stream = fs.createReadStream(file);
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      log(`app download ${filename}`);
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/status') {
+      reply(200, {
+        ok: true,
+        name: os.hostname(),
+        user: os.userInfo().username,
+        platform: process.platform,
+        version: VERSION,
+        uptimeSeconds: Math.round(os.uptime()),
+        chromeRunning: await chromeRunning(),
+      });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/apps') {
+      const built = buildRegistry();
+      reply(200, { ok: true, quick: built.quick, apps: built.apps });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/processes') {
+      const result = await listProcesses();
+      reply(result.ok ? 200 : 500, result);
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/open') {
+      const body = await readJson(req);
+      let entry = null;
+      if (body.id) {
+        if (!registry.size) buildRegistry();
+        entry = registry.get(String(body.id)) || null;
+        if (!entry) { reply(404, { ok: false, error: 'App is no longer in the list, refresh apps' }); return; }
+      } else if (body.target) {
+        entry = { name: path.basename(String(body.target)).replace(/\.(exe|lnk)$/i, ''), target: String(body.target) };
+      } else {
+        reply(400, { ok: false, error: 'Missing app id or target' });
+        return;
+      }
+      const result = await launchTarget(entry.target);
+      if (!result.ok) { reply(500, result); return; }
+      log(`launched ${entry.name}`);
+      reply(200, { ok: true, launched: entry.name });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/close') {
+      const body = await readJson(req);
+      const result = await closeTarget(body);
+      if (!result.ok) { reply(400, result); return; }
+      log(`closed ${body.pid || body.name}${body.force ? ' (force)' : ''}`);
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/chrome/newtab') {
+      const result = await chromeNewTab();
+      if (!result.ok) { reply(500, result); return; }
+      log(`chrome new tab (${result.mode})`);
+      reply(200, { ok: true, mode: result.mode });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/chrome/open') {
+      const body = await readJson(req);
+      const result = await chromeOpenUrl(body.url);
+      if (!result.ok) { reply(400, result); return; }
+      log(`chrome open ${String(body.url).slice(0, 80)}`);
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/power') {
+      const body = await readJson(req);
+      const result = await powerAction(String(body.action || ''));
+      if (!result.ok) { reply(400, result); return; }
+      log(`power ${body.action}`);
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/input/mouse') {
+      const body = await readJson(req);
+      const result = inputMouse(body);
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/input/key') {
+      const body = await readJson(req);
+      const result = inputKey(body);
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/media') {
+      const body = await readJson(req);
+      const result = mediaAction(body.action);
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, { ok: true });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/music/search') {
+      const result = await youtubeSearch(url.searchParams.get('q') || '');
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, result);
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/music/play') {
+      const body = await readJson(req);
+      const result = await musicPlay(body.id);
+      if (!result.ok) { reply(400, result); return; }
+      log(`music play ${result.id} (${result.started ? 'started' : 'opened only'}: ${result.detail || '?'})`);
+      reply(200, result);
+      return;
+    }
+    reply(404, { ok: false, error: 'Not found' });
+  } catch (error) {
+    reply(400, { ok: false, error: String(error.message || error) });
+  } finally {
+    const quiet = status < 400 && (url.pathname.startsWith('/api/input/') || url.pathname === '/api/media');
+    if (!quiet) log(`${route} ${status} ${Date.now() - started}ms`);
+  }
+});
+
+function lanAddresses() {
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const item of list || []) {
+      if (item.family === 'IPv4' && !item.internal) out.push({ name, address: item.address });
+    }
+  }
+  return out;
+}
+
+server.on('error', (error) => {
+  console.error(`PC Agent failed to start: ${error.message}`);
+  process.exit(1);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('');
+  console.log(`PC Agent v${VERSION} is running`);
+  console.log(`Port: ${PORT}`);
+  const addresses = lanAddresses();
+  for (const item of addresses) console.log(`  http://${item.address}:${PORT}  (${item.name})`);
+  console.log('');
+  console.log(`Pairing code: ${TOKEN}`);
+  console.log('Open the PC Remote app on your phone, enter one of the addresses above,');
+  console.log('the port, and this pairing code. Keep this window open while using the app.');
+  console.log('');
+  startInputHelper();
+});
+
+process.on('exit', () => {
+  try { if (inputProc) inputProc.kill(); } catch {}
+});
