@@ -1,6 +1,6 @@
 # PC Agent
 
-Node.js HTTP agent for **PC Remote**, the companion Android app ([pc-control-android-app](../pc-control-android-app)). It runs on a Windows PC on your local network and lets the phone launch and close apps, control the mouse and keyboard, send media keys, open Chrome tabs, play a YouTube search on the PC, and power-control the machine.
+Node.js HTTP agent for **PC Remote**, the companion Android app ([pc-control-android-app](https://github.com/Widana12/pc-control-android-app)). It runs on a Windows PC on your local network and lets the phone launch and close apps, control the mouse and keyboard, send media keys, open Chrome tabs, play a YouTube search on the PC, and power-control the machine.
 
 Single file [server.mjs](server.mjs) with no npm dependencies. Input and Chrome interactions are done by the helper PowerShell scripts:
 
