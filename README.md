@@ -1,8 +1,23 @@
 # PC Agent
 
-Node.js HTTP agent for **PC Remote**, the companion Android app ([pc-control-android-app](https://github.com/Widana12/pc-control-android-app)). It runs on a Windows PC on your local network and lets the phone launch and close apps, control the mouse and keyboard, send media keys, open Chrome tabs, play a YouTube search on the PC, and power-control the machine.
+Node.js remote-control agent for a Windows PC, part of **PC Remote** — control your PC from your phone on the same Wi-Fi.
 
-Single file [server.mjs](server.mjs) with no npm dependencies. Input and Chrome interactions are done by the helper PowerShell scripts:
+| Part | Repository | What it is |
+| --- | --- | --- |
+| **PC Agent** | this repo | HTTP + auto-search server that runs on the PC |
+| **PC Remote Desktop** | [pc-remote-desktop](https://github.com/Widana12/pc-remote-desktop) | Windows tray app that runs this agent for you, shows the pairing code and adds power buttons — no Node install needed |
+| **PC Remote** | [pc-control-android-app](https://github.com/Widana12/pc-control-android-app) | Android app that controls the PC |
+
+The agent is a single file, [server.mjs](server.mjs), with no npm dependencies (Node 24 built-ins only). It lets the phone:
+
+- find the PC on the network and get its MAC address (**auto search**) for one-tap pairing and Wake-on-LAN
+- launch and close apps, list installed apps and running processes
+- control the mouse and keyboard (trackpad, typing, shortcuts) and send media keys
+- open Chrome tabs and URLs, and play a YouTube search in Chrome on the PC
+- power-control the PC: lock, sleep, restart, shut down
+- update the Android app itself through the in-app updater
+
+Input and Chrome interactions are done by the helper PowerShell scripts:
 
 - [input-helper.ps1](input-helper.ps1) — synthetic mouse moves/clicks/scroll, text typing, key presses and media keys via `SendInput`
 - [music-play.ps1](music-play.ps1) — waits for the new YouTube tab, brings Chrome to the front and clicks the player once so playback starts
@@ -11,31 +26,56 @@ Single file [server.mjs](server.mjs) with no npm dependencies. Input and Chrome 
 
 Requires Windows and Node 24 on the PC (`start-pc-agent.cmd` prefers `..\.tools\node-v24.22.1-win-x64\node.exe` if present, otherwise `node` from `PATH`).
 
+The easiest setup is the desktop tray app, **PC Remote Desktop** ([pc-remote-desktop](https://github.com/Widana12/pc-remote-desktop)): it bundles this agent and runs it for you, with no separate Node install.
+
+To run the console agent directly:
+
 1. Run `start-pc-agent.cmd` (or `node server.mjs`).
 2. On first run it creates `config.json` with a random 8-character pairing code; the console prints the LAN URLs, port and pairing code.
-3. In the PC Remote app, enter the PC's IP address, port (default `8787`) and the pairing code.
+3. In the PC Remote app, tap **Auto search for PC** — it fills the address, port and MAC address automatically — then enter the pairing code shown on the PC.
 
 - `install-autostart.cmd` creates a minimized Startup shortcut (`PC Agent.lnk`) pointing at `start-pc-agent.cmd`; `uninstall-autostart.cmd` removes it.
-- Windows Firewall may ask to allow Node — allow it on Private networks. The agent is LAN-only; do not expose port 8787 to the internet.
+- Windows Firewall may ask to allow Node — allow it on **Private** networks: TCP `8787` (HTTP) and UDP `8788` (auto search). The agent is LAN-only; do not expose these ports to the internet.
 
-## config.json
+## Auto search
 
-Created automatically next to `server.mjs` and ignored by git:
+The agent answers discovery probes on **UDP 8788** (`PC_DISCOVERY_PORT` overrides the port). The phone broadcasts the magic string `PCREMOTE_DISCOVER_V1` to the subnet and the agent replies with JSON:
+
+```json
+{
+  "app": "pc-remote-agent",
+  "version": "1.4.0",
+  "name": "DESKTOP-…",
+  "port": 8787,
+  "mac": "9C:6B:00:56:81:21",
+  "adapters": [{ "name": "Ethernet", "address": "192.168.0.9", "mac": "9C:6B:00:56:81:21" }]
+}
+```
+
+The phone uses `name`, `port`, `mac` and the adapter address to fill in the connection form; the MAC is also what Wake-on-LAN needs to turn the PC on from off. If UDP broadcast is blocked (guest Wi-Fi, firewall), the phone falls back to probing `GET /ping` on port 8787 across the local `/24`.
+
+`PC_AGENT_CONFIG` points the agent at a different `config.json` (the desktop app keeps its own at `%APPDATA%\PC Remote\config.json`).
+
+## Pairing code and config.json
+
+`config.json` is created automatically next to `server.mjs` (and ignored by git) when it is missing or the `token` is empty/short:
 
 ```json
 { "port": 8787, "token": "a1b2c3d4" }
 ```
 
-Change `port` if 8787 is taken; `token` is the pairing code required by the app.
+- `token` is the pairing code the phone must send. It is generated randomly (`crypto.randomBytes`), so every PC gets its own code.
+- `port` defaults to `8787`; change it if something else already uses that port.
+- Delete `config.json` and restart the agent to get a new pairing code (the phone must be paired again).
 
 ## HTTP API
 
-Every `/api/*` request must send the header `x-pc-token: <token>` (otherwise `401 {"ok":false,"error":"Wrong pairing code"}`). `GET /ping` is the only unauthenticated route.
+Every `/api/*` request must send the header `x-pc-token: <token>` (compared in constant time); otherwise the agent answers `401 {"ok":false,"error":"Wrong pairing code"}`. `GET /ping` and the UDP discovery responder are the only unauthenticated routes.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/ping` | Health check: `{ ok, app: "pc-agent", version }` |
-| GET | `/api/status` | PC name, user, platform, agent version, uptime, whether Chrome is running |
+| GET | `/ping` | Health check / discovery fallback: `{ ok, app: "pc-agent", version, name, mac }` |
+| GET | `/api/status` | PC name, user, platform, agent version, uptime, whether Chrome is running, `mac`, `addresses`, `lastClient` (last non-loopback authorized request: `{ address, at }`) |
 | GET | `/api/apps` | Quick apps and installed apps (from Start menu / registry shortcuts) |
 | GET | `/api/processes` | Running processes (`pid`, name, title, memory) |
 | POST | `/api/open` | Launch an app: `{ id }` from `/api/apps`, or `{ target }` (path, name or URI) |
@@ -67,7 +107,7 @@ This copies the APK to `app/pc-remote.apk` and rewrites `app/manifest.json` (`ve
 
 | File | Purpose |
 | --- | --- |
-| `server.mjs` | HTTP server, auth, app registry, process control, Chrome/power/music helpers, updater endpoints |
+| `server.mjs` | HTTP server, auth, UDP discovery, app registry, process control, Chrome/power/music helpers, updater endpoints |
 | `input-helper.ps1` | Long-lived PowerShell helper that executes queued mouse/keyboard/type commands |
 | `music-play.ps1` | UIAutomation helper: waits for the YouTube tab, focuses Chrome and clicks the player |
 | `start-pc-agent.cmd` | Starts the agent in a "PC Agent" console window |
@@ -75,3 +115,7 @@ This copies the APK to `app/pc-remote.apk` and rewrites `app/manifest.json` (`ve
 | `publish-apk.cmd` / `publish-apk.mjs` | Publish an APK build for the in-app updater |
 | `app/manifest.json`, `app/pc-remote.apk` | Latest published app build served to the phone |
 | `config.json` | Port + pairing code (generated, gitignored) |
+
+## Security
+
+The agent is designed for a trusted home LAN: it accepts unencrypted HTTP on port 8787 and grants full control of the PC (apps, keyboard, mouse, power) to anyone who has the pairing code. Do not port-forward it, put it on a public network, or reuse the same code on untrusted networks. Use **New code** in the desktop app (or edit `config.json`) if the code was ever shared.

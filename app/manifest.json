@@ -1,7 +1,7 @@
 {
-  "versionCode": 4,
-  "versionName": "1.3.0",
-  "sha256": "ce2793c2fe722d6be331d94c076e7d6b62e547cf8afaa7a9b501f52bb09588c2",
-  "publishedAt": "2026-12-22T00:29:00Z",
-  "notes": "Song search: type a song on the phone, pick a YouTube result and it plays on the PC; Spotify shortcut opens the same search in the Spotify app"
+  "versionCode": 5,
+  "versionName": "1.4.0",
+  "sha256": "71f73f918be9b18790cdcff28ecfe89e7b9ec8b6cff4015d334906ec7ab68f6b",
+  "publishedAt": "2026-12-24T03:00:28Z",
+  "notes": "Auto search: finds your PC on the Wi-Fi automatically and fills the address and MAC address (needs PC Remote desktop app 1.4.0 or pc-agent 1.4.0)"
 }

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,12 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { spawn, execFile } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+const CONFIG_PATH = process.env.PC_AGENT_CONFIG || path.join(__dirname, 'config.json');
 const APP_DIR = path.join(__dirname, 'app');
 const APP_APK_NAME = 'pc-remote.apk';
 const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
 const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
+const DISCOVERY_PORT = Number(process.env.PC_DISCOVERY_PORT) || 8788;
+const DISCOVERY_MAGIC = 'PCREMOTE_DISCOVER_V1';
 
 function readManifest() {
   try {
@@ -608,11 +611,38 @@ function respond(res, code, body) {
   res.end(data);
 }
 
+function networkAdapters() {
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const item of list || []) {
+      if (item.family !== 'IPv4' || item.internal) continue;
+      const mac = String(item.mac || '').toUpperCase();
+      const usable = mac && mac !== '00:00:00:00:00:00' && mac !== 'FF:FF:FF:FF:FF:FF' ? mac : '';
+      out.push({ name, address: item.address, mac: usable });
+    }
+  }
+  return out;
+}
+
+const VIRTUAL_ADAPTER = /virtual|vethernet|vmware|virtualbox|hyper-v|wsl|tailscale|zerotier|bluetooth|npcap|loopback|mumu|docker/i;
+
+function primaryMac(adapters = networkAdapters()) {
+  const usable = adapters.filter((item) => item.mac && !VIRTUAL_ADAPTER.test(item.name));
+  return (usable.find((item) => /ethernet|eth|lan|wi-?fi|wlan/i.test(item.name)) || usable[0] || { mac: '' }).mac;
+}
+
+let lastClient = null;
+
 function authorized(req) {
   const given = String(req.headers['x-pc-token'] || '');
   const a = Buffer.from(given);
   const b = Buffer.from(TOKEN);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (ok) {
+    const address = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    if (address && !address.startsWith('127.') && address !== '::1') lastClient = { address, at: Date.now() };
+  }
+  return ok;
 }
 
 function log(line) {
@@ -629,7 +659,7 @@ const server = http.createServer(async (req, res) => {
   const reply = (code, body) => { status = code; respond(res, code, body); };
   try {
     if (req.method === 'GET' && url.pathname === '/ping') {
-      reply(200, { ok: true, app: 'pc-agent', version: VERSION });
+      reply(200, { ok: true, app: 'pc-agent', version: VERSION, name: os.hostname(), mac: primaryMac() });
       return;
     }
     if (!authorized(req)) {
@@ -662,6 +692,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/status') {
+      const adapters = networkAdapters();
       reply(200, {
         ok: true,
         name: os.hostname(),
@@ -670,6 +701,9 @@ const server = http.createServer(async (req, res) => {
         version: VERSION,
         uptimeSeconds: Math.round(os.uptime()),
         chromeRunning: await chromeRunning(),
+        mac: primaryMac(adapters),
+        addresses: adapters.map((item) => ({ name: item.name, address: item.address, mac: item.mac })),
+        lastClient,
       });
       return;
     }
@@ -778,13 +812,31 @@ const server = http.createServer(async (req, res) => {
 });
 
 function lanAddresses() {
-  const out = [];
-  for (const [name, list] of Object.entries(os.networkInterfaces())) {
-    for (const item of list || []) {
-      if (item.family === 'IPv4' && !item.internal) out.push({ name, address: item.address });
-    }
-  }
-  return out;
+  return networkAdapters().map((item) => ({ name: item.name, address: item.address }));
+}
+
+function startDiscovery() {
+  const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  socket.on('error', (error) => {
+    console.error(`Auto search (UDP ${DISCOVERY_PORT}) unavailable: ${error.code || error.message}`);
+    try { socket.close(); } catch {}
+  });
+  socket.on('message', (message, rinfo) => {
+    if (message.length > 512 || message.toString('utf8').trim() !== DISCOVERY_MAGIC) return;
+    const adapters = networkAdapters();
+    const payload = Buffer.from(JSON.stringify({
+      app: 'pc-remote-agent',
+      version: VERSION,
+      name: os.hostname(),
+      port: PORT,
+      mac: primaryMac(adapters),
+      adapters,
+    }));
+    socket.send(payload, rinfo.port, rinfo.address);
+  });
+  socket.bind(DISCOVERY_PORT, '0.0.0.0', () => {
+    console.log(`Auto search: answering on UDP ${DISCOVERY_PORT}`);
+  });
 }
 
 server.on('error', (error) => {
@@ -803,6 +855,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('Open the PC Remote app on your phone, enter one of the addresses above,');
   console.log('the port, and this pairing code. Keep this window open while using the app.');
   console.log('');
+  startDiscovery();
   startInputHelper();
 });
 
