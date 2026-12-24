@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "1.4.0",
-  "sha256": "71f73f918be9b18790cdcff28ecfe89e7b9ec8b6cff4015d334906ec7ab68f6b",
-  "publishedAt": "2026-12-24T03:00:28Z",
-  "notes": "Auto search: finds your PC on the Wi-Fi automatically and fills the address and MAC address (needs PC Remote desktop app 1.4.0 or pc-agent 1.4.0)"
+  "versionCode": 7,
+  "versionName": "1.6.0",
+  "sha256": "c71407556dece0115c0466818664f039487f300721e621b3a6e908538359c37c",
+  "publishedAt": "2026-12-24T19:04:45Z",
+  "notes": "Voicemeeter mixer moved to the separate VM Remote app; Control tab keeps trackpad, keyboard and media keys"
 }

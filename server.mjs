@@ -13,7 +13,7 @@ const APP_DIR = path.join(__dirname, 'app');
 const APP_APK_NAME = 'pc-remote.apk';
 const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
 const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
-const VERSION = '1.4.0';
+const VERSION = '1.6.0';
 const DISCOVERY_PORT = Number(process.env.PC_DISCOVERY_PORT) || 8788;
 const DISCOVERY_MAGIC = 'PCREMOTE_DISCOVER_V1';
 

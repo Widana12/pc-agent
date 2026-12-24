@@ -22,6 +22,8 @@ Input and Chrome interactions are done by the helper PowerShell scripts:
 - [input-helper.ps1](input-helper.ps1) — synthetic mouse moves/clicks/scroll, text typing, key presses and media keys via `SendInput`
 - [music-play.ps1](music-play.ps1) — waits for the new YouTube tab, brings Chrome to the front and clicks the player once so playback starts
 
+Voicemeeter control moved to the separate **VM Remote** app ([vm-agent](https://github.com/Widana12/vm-agent), [vm-remote-desktop](https://github.com/Widana12/vm-remote-desktop), [vm-remote-android-app](https://github.com/Widana12/vm-remote-android-app)). PC Agent 1.6.0 no longer includes it.
+
 ## Quick start
 
 Requires Windows and Node 24 on the PC (`start-pc-agent.cmd` prefers `..\.tools\node-v24.22.1-win-x64\node.exe` if present, otherwise `node` from `PATH`).
@@ -44,7 +46,7 @@ The agent answers discovery probes on **UDP 8788** (`PC_DISCOVERY_PORT` override
 ```json
 {
   "app": "pc-remote-agent",
-  "version": "1.4.0",
+  "version": "1.6.0",
   "name": "DESKTOP-…",
   "port": 8787,
   "mac": "9C:6B:00:56:81:21",
