@@ -13,7 +13,8 @@ const APP_DIR = path.join(__dirname, 'app');
 const APP_APK_NAME = 'pc-remote.apk';
 const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
 const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
-const VERSION = '1.6.0';
+const YT_HELPER = path.join(__dirname, 'yt-helper.ps1');
+const VERSION = '1.7.0';
 const DISCOVERY_PORT = Number(process.env.PC_DISCOVERY_PORT) || 8788;
 const DISCOVERY_MAGIC = 'PCREMOTE_DISCOVER_V1';
 
@@ -533,10 +534,12 @@ public static class YtWin {
   return { title, tabs };
 }
 
-async function musicPlay(rawId) {
+async function musicPlay(rawId, rawList) {
   const id = String(rawId || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return { ok: false, error: 'Invalid video id' };
-  const url = `https://www.youtube.com/watch?v=${id}`;
+  const list = String(rawList || '').trim();
+  if (list && !/^[A-Za-z0-9_-]{10,64}$/.test(list)) return { ok: false, error: 'Invalid playlist id' };
+  const url = `https://www.youtube.com/watch?v=${id}${list ? `&list=${encodeURIComponent(list)}` : ''}`;
   const prev = await youtubeWindowState();
   const opened = await chromeOpenUrl(url);
   if (!opened.ok) return opened;
@@ -551,7 +554,351 @@ async function musicPlay(rawId) {
     });
   });
   const started = result.ok && result.stdout.endsWith('clicked');
-  return { ok: true, id, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
+  return { ok: true, id, list, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
+}
+
+// ---- YouTube in Chrome: what's playing, queue and playback control ----
+// yt-helper.ps1 reads Chrome's active YouTube tab URL (UI Automation omnibox), the Chrome media
+// session (Windows SMTC: status, position, duration) and drives play/pause, next/prev and seek.
+let ytProc = null;
+let ytReady = false;
+let ytPending = null;
+let ytChain = Promise.resolve();
+
+function settleYtError(error) {
+  if (!ytPending) return;
+  const entry = ytPending;
+  ytPending = null;
+  clearTimeout(entry.timer);
+  entry.reject(error);
+}
+
+function settleYtLine(text) {
+  if (!ytPending) return;
+  const entry = ytPending;
+  ytPending = null;
+  clearTimeout(entry.timer);
+  try { entry.resolve(JSON.parse(text)); } catch { entry.reject(new Error('Bad reply from the YouTube helper')); }
+}
+
+function writeYtPending() {
+  if (!ytPending || ytPending.sent || !ytReady || !ytProc || ytProc.exitCode !== null) return;
+  ytPending.sent = true;
+  try { ytProc.stdin.write(ytPending.payload); } catch { settleYtError(new Error('Could not talk to the YouTube helper')); }
+}
+
+function startYtHelper() {
+  if (ytProc && ytProc.exitCode === null) return ytProc;
+  ytReady = false;
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', YT_HELPER], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  ytProc = child;
+  child.stdin.on('error', () => {});
+  let buffer = '';
+  if (child.stdout) {
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        if (line === 'READY') {
+          if (!ytReady) {
+            ytReady = true;
+            log('youtube helper ready');
+            writeYtPending();
+          }
+        } else {
+          settleYtLine(line);
+          writeYtPending();
+        }
+      }
+    });
+  }
+  if (child.stderr) {
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      const text = String(chunk).trim();
+      if (text) log(`youtube helper stderr: ${text.slice(0, 200)}`);
+    });
+  }
+  child.on('exit', (code) => {
+    if (ytProc === child) { ytProc = null; ytReady = false; }
+    if (ytPending) settleYtError(new Error('YouTube helper stopped'));
+    log(`youtube helper exited (${code})`);
+  });
+  return child;
+}
+
+function ytCommand(command, timeoutMs = 8000) {
+  const run = () => new Promise((resolve, reject) => {
+    const entry = { resolve, reject, payload: `${command}\n`, sent: false };
+    entry.timer = setTimeout(() => {
+      if (ytPending === entry) { ytPending = null; reject(new Error('YouTube helper timed out')); }
+    }, timeoutMs + 6000);
+    ytPending = entry;
+    startYtHelper();
+    writeYtPending();
+  });
+  const result = ytChain.then(run, run);
+  ytChain = result.then(() => {}, () => {});
+  return result;
+}
+
+const YT_PAGE_TTL = 5 * 60 * 1000;
+const YT_PAGE_FAIL_TTL = 30 * 1000;
+const ytPageCache = new Map();
+
+function extractYtJson(html, marker) {
+  const start = html.indexOf(marker);
+  if (start < 0) return null;
+  let i = start + marker.length;
+  while (i < html.length && /\s/.test(html[i])) i += 1;
+  if (html[i] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let j = i; j < html.length; j += 1) {
+    const ch = html[j];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try { return JSON.parse(html.slice(i, j + 1)); } catch { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+function ytText(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value.runs)) return value.runs.map((run) => run.text || '').join('');
+  return String(value.simpleText || '');
+}
+
+// Watch page HTML carries the video details and the mix/playlist queue (current + upcoming).
+async function ytPageInfo(videoId, listId) {
+  const key = `${videoId}|${listId}`;
+  const hit = ytPageCache.get(key);
+  if (hit && Date.now() - hit.at < (hit.data ? YT_PAGE_TTL : YT_PAGE_FAIL_TTL)) return hit.data;
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}${listId ? `&list=${encodeURIComponent(listId)}` : ''}&hl=en`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  let html = '';
+  try {
+    const res = await fetch(watchUrl, {
+      headers: { 'user-agent': YT_UA, 'accept-language': 'en-US,en;q=0.9', cookie: 'CONSENT=YES+; SOCS=CAI' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    html = await res.text();
+  } catch {
+    ytPageCache.set(key, { at: Date.now(), data: null });
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+  const data = extractYtJson(html, 'var ytInitialData = ');
+  const player = extractYtJson(html, 'var ytInitialPlayerResponse = ');
+  const details = player && player.videoDetails ? player.videoDetails : {};
+  const twoCol = data && data.contents && data.contents.twoColumnWatchNextResults;
+  const playlist = twoCol && twoCol.playlist && twoCol.playlist.playlist;
+  let mix = null;
+  if (playlist && Array.isArray(playlist.contents)) {
+    const items = [];
+    let ordinal = 0;
+    for (const entry of playlist.contents) {
+      const item = entry && entry.playlistPanelVideoRenderer;
+      if (!item || !item.videoId) continue;
+      const nav = item.navigationEndpoint && item.navigationEndpoint.watchEndpoint;
+      const rawIndex = item.index !== undefined ? item.index : nav && nav.index;
+      const index = Number.isFinite(Number(rawIndex)) ? Number(rawIndex) : ordinal;
+      ordinal += 1;
+      items.push({
+        id: String(item.videoId),
+        title: ytText(item.title).slice(0, 160),
+        channel: ytText(item.longBylineText).slice(0, 80),
+        duration: String((item.lengthText && item.lengthText.simpleText) || '').slice(0, 16),
+        index,
+        current: Boolean(item.selected),
+      });
+      if (items.length >= 60) break;
+    }
+    if (items.length) {
+      let currentIndex = items.findIndex((item) => item.current);
+      if (currentIndex < 0) currentIndex = items.findIndex((item) => item.id === videoId);
+      if (currentIndex < 0) currentIndex = Math.min(Math.max(Number(playlist.currentIndex) || 0, 0), items.length - 1);
+      items.forEach((item, i) => { item.current = i === currentIndex; });
+      const next = items[currentIndex + 1] || null;
+      mix = {
+        id: String(playlist.playlistId || listId || ''),
+        title: ytText(playlist.title).slice(0, 160),
+        items,
+        currentIndex,
+        upNext: next ? { id: next.id, title: next.title, channel: next.channel, duration: next.duration } : null,
+      };
+    }
+  }
+  const info = {
+    title: String(details.title || '').slice(0, 180),
+    artist: String(details.author || '').slice(0, 120),
+    duration: Number(details.lengthSeconds) || 0,
+    mix,
+  };
+  ytPageCache.set(key, { at: Date.now(), data: info });
+  if (ytPageCache.size > 40) ytPageCache.delete(ytPageCache.keys().next().value);
+  return info;
+}
+
+function parseYtUrl(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 'youtube.com' && host !== 'm.youtube.com' && host !== 'music.youtube.com') return null;
+    let videoId = '';
+    if (parsed.pathname === '/watch') videoId = String(parsed.searchParams.get('v') || '');
+    else if (parsed.pathname.startsWith('/shorts/')) videoId = parsed.pathname.split('/')[2] || '';
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+    const listId = String(parsed.searchParams.get('list') || '');
+    return { videoId, listId: /^[A-Za-z0-9_-]{10,64}$/.test(listId) ? listId : '' };
+  } catch {
+    return null;
+  }
+}
+
+// Chrome only refreshes its SMTC timeline on play/pause/seek; anchor the last reported position and extrapolate.
+let ytTimeline = { key: '', pos: 0, at: 0, playing: false, duration: 0, holdUntil: 0 };
+function observeTimeline(chrome, videoId) {
+  if (!chrome) return;
+  const pos = Number(chrome.position) || 0;
+  const dur = Number(chrome.duration) || 0;
+  const playing = chrome.status === 'Playing';
+  const key = videoId || String(chrome.title || '');
+  const now = Date.now();
+  const prev = ytTimeline;
+  const posMoved = Math.abs(prev.pos - pos) > 0.75 && now >= prev.holdUntil;
+  if (!prev.key || prev.key !== key || prev.playing !== playing || posMoved) {
+    ytTimeline = { key, pos, at: now, playing, duration: dur, holdUntil: prev.key === key ? prev.holdUntil : 0 };
+  } else if (dur > 0) {
+    ytTimeline.duration = dur;
+  }
+}
+function estimateTimelinePosition() {
+  const t = ytTimeline;
+  if (!t.key) return 0;
+  const est = t.pos + (t.playing ? (Date.now() - t.at) / 1000 : 0);
+  return t.duration > 0 ? Math.min(Math.max(0, est), t.duration) : Math.max(0, est);
+}
+function anchorTimelineTarget(target) {
+  if (!ytTimeline.key) return;
+  ytTimeline.pos = Math.max(0, target);
+  ytTimeline.at = Date.now();
+  ytTimeline.holdUntil = Date.now() + 1500;
+}
+
+async function musicNow() {
+  let state;
+  try {
+    state = await ytCommand('S', 8000);
+  } catch {
+    return { ok: false, error: 'Could not read YouTube on the PC' };
+  }
+  const smtc = state && state.smtc && state.smtc.found ? state.smtc : null;
+  const chrome = smtc && /^Chrome/i.test(String(smtc.app || '')) ? smtc : null;
+  const yt = parseYtUrl(String((state && state.url) || ''));
+  observeTimeline(chrome, yt ? yt.videoId : '');
+  const playing = Boolean(chrome && chrome.status === 'Playing');
+  if (!yt) {
+    if (chrome && (chrome.status === 'Playing' || chrome.status === 'Paused')) {
+      return {
+        ok: true,
+        active: true,
+        playing,
+        status: String(chrome.status || '').toLowerCase(),
+        title: String(chrome.title || ''),
+        artist: String(chrome.artist || ''),
+        videoId: '',
+        listId: '',
+        position: Math.round(estimateTimelinePosition() * 100) / 100,
+        duration: Number(chrome.duration) || 0,
+        mix: null,
+        upNext: null,
+        canNext: Boolean(chrome.canNext),
+        canPrev: Boolean(chrome.canPrev),
+        canSeek: Boolean(chrome.canSeek),
+      };
+    }
+    return { ok: true, active: false, playing: false };
+  }
+  const info = await ytPageInfo(yt.videoId, yt.listId);
+  const currentItem = info && info.mix ? info.mix.items[info.mix.currentIndex] : null;
+  const duration = info && info.duration > 0 ? info.duration : (chrome && Number(chrome.duration) > 0 ? Number(chrome.duration) : 0);
+  return {
+    ok: true,
+    active: true,
+    playing,
+    status: chrome ? String(chrome.status || '').toLowerCase() : 'stopped',
+    title: (info && info.title) || (currentItem && currentItem.title) || (chrome && chrome.title) || '',
+    artist: (info && info.artist) || (currentItem && currentItem.channel) || (chrome && chrome.artist) || '',
+    videoId: yt.videoId,
+    listId: (info && info.mix && info.mix.id) || yt.listId,
+    position: Math.round(estimateTimelinePosition() * 100) / 100,
+    duration,
+    mix: info ? info.mix : null,
+    upNext: info && info.mix ? info.mix.upNext : null,
+    canNext: Boolean(chrome && chrome.canNext),
+    canPrev: Boolean(chrome && chrome.canPrev),
+    canSeek: Boolean(chrome && chrome.canSeek),
+  };
+}
+
+async function musicControl(body) {
+  const action = String(body.action || '').toLowerCase();
+  if (!['toggle', 'play', 'pause', 'next', 'prev', 'seek', 'skip'].includes(action)) return { ok: false, error: 'Unknown music action' };
+  let command = `C ${action}`;
+  let target = null;
+  if (action === 'seek' || action === 'skip') {
+    const value = Number(action === 'seek' ? body.position : body.seconds);
+    if (!Number.isFinite(value) || Math.abs(value) > 24 * 3600) return { ok: false, error: action === 'seek' ? 'Invalid seek position' : 'Invalid skip amount' };
+    if (action === 'seek') {
+      target = Math.max(0, value);
+    } else {
+      try {
+        const state = await ytCommand('S', 6000);
+        const smtc = state && state.smtc && state.smtc.found ? state.smtc : null;
+        const chrome = smtc && /^Chrome/i.test(String(smtc.app || '')) ? smtc : null;
+        if (chrome) observeTimeline(chrome, (parseYtUrl(String(state.url || '')) || {}).videoId || '');
+      } catch {
+        return { ok: false, error: 'YouTube in Chrome did not respond' };
+      }
+      const dur = ytTimeline.duration || 0;
+      target = estimateTimelinePosition() + value;
+      if (target < 0) target = 0;
+      if (dur > 0 && target > dur - 1) target = Math.max(0, dur - 1);
+    }
+    command = `C seek ${target.toFixed(3)}`;
+  }
+  try {
+    const result = await ytCommand(command, 5000);
+    if (!result || !result.ok) return { ok: false, error: (result && result.error) || 'Chrome did not accept the action' };
+    if (target !== null) anchorTimelineTarget(target);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'YouTube in Chrome did not respond' };
+  }
 }
 
 async function powerAction(action) {
@@ -794,11 +1141,24 @@ const server = http.createServer(async (req, res) => {
       reply(200, result);
       return;
     }
+    if (req.method === 'GET' && url.pathname === '/api/music/now') {
+      const result = await musicNow();
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, result);
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/music/control') {
+      const body = await readJson(req);
+      const result = await musicControl(body);
+      if (!result.ok) { reply(400, result); return; }
+      reply(200, { ok: true });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/music/play') {
       const body = await readJson(req);
-      const result = await musicPlay(body.id);
+      const result = await musicPlay(body.id, body.list);
       if (!result.ok) { reply(400, result); return; }
-      log(`music play ${result.id} (${result.started ? 'started' : 'opened only'}: ${result.detail || '?'})`);
+      log(`music play ${result.id}${result.list ? ` (list ${result.list})` : ''} (${result.started ? 'started' : 'opened only'}: ${result.detail || '?'})`);
       reply(200, result);
       return;
     }
@@ -806,7 +1166,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     reply(400, { ok: false, error: String(error.message || error) });
   } finally {
-    const quiet = status < 400 && (url.pathname.startsWith('/api/input/') || url.pathname === '/api/media');
+    const quiet = status < 400 && (url.pathname.startsWith('/api/input/') || url.pathname === '/api/media' || url.pathname === '/api/music/now' || url.pathname === '/api/music/control');
     if (!quiet) log(`${route} ${status} ${Date.now() - started}ms`);
   }
 });

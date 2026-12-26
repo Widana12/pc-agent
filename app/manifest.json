@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "1.6.0",
-  "sha256": "c71407556dece0115c0466818664f039487f300721e621b3a6e908538359c37c",
-  "publishedAt": "2026-12-24T19:04:45Z",
-  "notes": "Voicemeeter mixer moved to the separate VM Remote app; Control tab keeps trackpad, keyboard and media keys"
+  "versionCode": 8,
+  "versionName": "1.7.0",
+  "sha256": "59a6575458f854f26a9e4f19d7543f11a0c83e7a3422fd52584e4fe65b7df8f9",
+  "publishedAt": "2026-12-26T10:39:42Z",
+  "notes": "YouTube remote: Now playing card (play/pause, prev/next, ±10 s skip, drag to seek), Up next, and the Mix playlist queue with tap-to-play. Needs PC Remote Desktop 1.7.0."
 }
