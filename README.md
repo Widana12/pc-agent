@@ -24,7 +24,7 @@ Input and Chrome interactions are done by the helper PowerShell scripts:
 - [music-play.ps1](music-play.ps1) — waits for the new YouTube tab, brings Chrome to the front and clicks the player once so playback starts
 - [yt-helper.ps1](yt-helper.ps1) — long-lived helper: reads the YouTube address from Chrome's address bar (UI Automation) and the media session (Windows SMTC) while Chrome is playing, and sends play/pause/next/previous/seek to Chrome through SMTC
 
-Voicemeeter control moved to the separate **VM Remote** app ([vm-agent](https://github.com/Widana12/vm-agent), [vm-remote-desktop](https://github.com/Widana12/vm-remote-desktop), [vm-remote-android-app](https://github.com/Widana12/vm-remote-android-app)). PC Agent 1.6.0 no longer includes it.
+Voicemeeter control moved to the separate **Voicemeeter Remote** apps ([voicemeeter-agent](https://github.com/Widana12/voicemeeter-agent), [voicemeeter-remote-desktop](https://github.com/Widana12/voicemeeter-remote-desktop), [voicemeeter-remote-android](https://github.com/Widana12/voicemeeter-remote-android)). PC Agent 1.6.0 no longer includes it.
 
 ## Quick start
 
