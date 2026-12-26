@@ -14,7 +14,7 @@ const APP_APK_NAME = 'pc-remote.apk';
 const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
 const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
 const YT_HELPER = path.join(__dirname, 'yt-helper.ps1');
-const VERSION = '1.7.1';
+const VERSION = '1.7.2';
 const DISCOVERY_PORT = Number(process.env.PC_DISCOVERY_PORT) || 8788;
 const DISCOVERY_MAGIC = 'PCREMOTE_DISCOVER_V1';
 
@@ -477,64 +477,8 @@ async function youtubeSearch(rawQuery) {
   return { ok: true, results };
 }
 
-// Active YouTube Chrome window + how many tabs it has, captured before opening the watch tab
-// so the play script can tell when the new tab has taken over (even for the same video title).
-async function youtubeWindowState() {
-  const script = `Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-Add-Type -AssemblyName WindowsBase
-$uiaRefs = @([System.Windows.Automation.AutomationElement].Assembly.Location, [System.Windows.Automation.ControlType].Assembly.Location, [System.Windows.Rect].Assembly.Location)
-Add-Type -ReferencedAssemblies $uiaRefs -TypeDefinition @"
-using System;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Windows.Automation;
-public static class YtWin {
-  delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
-  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-  static string TitleOf(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, sb.Capacity); return sb.ToString(); }
-  static bool IsChrome(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); try { using (var p = Process.GetProcessById((int)pid)) { return string.Equals(p.ProcessName, "chrome", StringComparison.OrdinalIgnoreCase); } } catch { return false; } }
-  static int CountTabs(IntPtr hWnd) {
-    try {
-      var root = AutomationElement.FromHandle(hWnd);
-      if (root == null) return 0;
-      double top = root.Current.BoundingRectangle.Top;
-      var items = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
-      int n = 0;
-      foreach (AutomationElement el in items) { var r = el.Current.BoundingRectangle; if (!r.IsEmpty && r.Top < top + 90 && r.Height > 0) n++; }
-      return n;
-    } catch { return 0; }
-  }
-  public static string Find() {
-    IntPtr found = IntPtr.Zero;
-    string title = "";
-    EnumWindows((h, l) => {
-      if (found != IntPtr.Zero || !IsWindowVisible(h)) return true;
-      string t = TitleOf(h);
-      if (t.IndexOf("YouTube", StringComparison.OrdinalIgnoreCase) < 0 || !IsChrome(h)) return true;
-      found = h; title = t;
-      return false;
-    }, IntPtr.Zero);
-    if (found == IntPtr.Zero) return "0\\n";
-    return CountTabs(found) + "\\n" + title;
-  }
-}
-"@
-[Console]::Out.WriteLine([YtWin]::Find())`;
-  const result = await ps(script, 10000);
-  if (!result.ok) return { title: '', tabs: 0 };
-  const text = result.stdout.replace(/\r/g, '').trim();
-  const nl = text.indexOf('\n');
-  const tabs = parseInt(nl < 0 ? text : text.slice(0, nl), 10) || 0;
-  const title = nl < 0 ? '' : text.slice(nl + 1).trim();
-  return { title, tabs };
-}
-
 async function musicPlay(rawId, rawList, rawIndex) {
+  if (!CHROME) return { ok: false, error: 'Google Chrome was not found on this PC' };
   const id = String(rawId || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return { ok: false, error: 'Invalid video id' };
   const list = String(rawList || '').trim();
@@ -542,21 +486,32 @@ async function musicPlay(rawId, rawList, rawIndex) {
   const idx = Number(rawIndex);
   const index = list && Number.isInteger(idx) && idx > 0 && idx <= 500 ? idx : 0;
   const url = `https://www.youtube.com/watch?v=${id}${list ? `&list=${encodeURIComponent(list)}` : ''}${index ? `&index=${index}` : ''}`;
-  const prev = await youtubeWindowState();
-  const opened = await chromeOpenUrl(url);
-  if (!opened.ok) return opened;
-  // Chrome pauses videos opened from outside the browser; music-play.ps1 waits for the
-  // new watch tab, brings Chrome to the front and clicks the player so playback starts.
+  // Tell the play script which window/tab is currently playing (media title + address) so it
+  // navigates that YouTube tab in place instead of opening a new Chrome tab.
+  let hint = '';
+  let activeVideoId = '';
+  try {
+    const state = await ytCommand('S', 6000);
+    if (state && state.smtc && state.smtc.found) hint = String(state.smtc.title || '');
+    const cur = parseYtUrl(String((state && state.url) || ''));
+    if (cur && cur.videoId) activeVideoId = cur.videoId;
+  } catch {}
+  // music-play.ps1 reuses the existing YouTube tab (address bar navigation); only when Chrome
+  // has no YouTube tab does it open one, then waits for the watch page and clicks play if needed.
   const result = await new Promise((resolve) => {
     execFile('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-      '-File', MUSIC_PLAY_SCRIPT, '-PrevTitleB64', b64(prev.title), '-PrevTabs', String(prev.tabs), '-TimeoutMs', '18000', '-SettleMs', '3000',
-    ], { timeout: 27000, windowsHide: true }, (error, stdout) => {
+      '-File', MUSIC_PLAY_SCRIPT,
+      '-UrlB64', b64(url), '-HintB64', b64(hint), '-ActiveVideoId', activeVideoId, '-ChromeB64', b64(CHROME),
+      '-TimeoutMs', '18000', '-SettleMs', '3000',
+    ], { timeout: 45000, windowsHide: true }, (error, stdout) => {
       resolve({ ok: !error, stdout: String(stdout || '').trim() });
     });
   });
-  const started = result.ok && result.stdout.endsWith('clicked');
-  return { ok: true, id, list, index, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
+  const detail = result.stdout || (result.ok ? '' : 'script failed');
+  const started = result.ok && /(^|:)(clicked|playing)$/.test(detail);
+  const reused = detail.startsWith('reuse:');
+  return { ok: true, id, list, index, url, started, reused, detail };
 }
 
 // ---- YouTube in Chrome: what's playing, queue and playback control ----
