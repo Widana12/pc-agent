@@ -14,7 +14,7 @@ The agent is a single file, [server.mjs](server.mjs), with no npm dependencies (
 - launch and close apps, list installed apps and running processes
 - control the mouse and keyboard (trackpad, typing, shortcuts) and send media keys
 - open Chrome tabs and URLs, and play a YouTube search in Chrome on the PC
-- follow and control YouTube playback in Chrome: what is playing now, play/pause, previous/next, seek and ±10 s skip, the up-next track and the mix/playlist queue
+- follow and control YouTube playback in Chrome: what is playing now, play/pause, previous/next, seek and ±10 s skip, the up-next track and the mix/playlist queue as it actually appears in YouTube's playlist panel
 - power-control the PC: lock, sleep, restart, shut down
 - update the Android app itself through the in-app updater
 
@@ -22,7 +22,7 @@ Input and Chrome interactions are done by the helper PowerShell scripts:
 
 - [input-helper.ps1](input-helper.ps1) — synthetic mouse moves/clicks/scroll, text typing, key presses and media keys via `SendInput`
 - [music-play.ps1](music-play.ps1) — waits for the new YouTube tab, brings Chrome to the front and clicks the player once so playback starts
-- [yt-helper.ps1](yt-helper.ps1) — long-lived helper: reads the YouTube address from Chrome's address bar (UI Automation) and the media session (Windows SMTC) while Chrome is playing, and sends play/pause/next/previous/seek to Chrome through SMTC
+- [yt-helper.ps1](yt-helper.ps1) — long-lived helper: reads the YouTube address from Chrome's address bar and the rendered playlist queue from the YouTube page (UI Automation), reads the media session (Windows SMTC) while Chrome is playing, and sends play/pause/next/previous/seek to Chrome through SMTC
 
 Voicemeeter control moved to the separate **Voicemeeter Remote** apps ([voicemeeter-agent](https://github.com/Widana12/voicemeeter-agent), [voicemeeter-remote-desktop](https://github.com/Widana12/voicemeeter-remote-desktop), [voicemeeter-remote-android](https://github.com/Widana12/voicemeeter-remote-android)). PC Agent 1.6.0 no longer includes it.
 
@@ -48,7 +48,7 @@ The agent answers discovery probes on **UDP 8788** (`PC_DISCOVERY_PORT` override
 ```json
 {
   "app": "pc-remote-agent",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "name": "DESKTOP-…",
   "port": 8787,
   "mac": "9C:6B:00:56:81:21",
@@ -91,8 +91,8 @@ Every `/api/*` request must send the header `x-pc-token: <token>` (compared in c
 | POST | `/api/input/key` | Type text or press a key with optional modifiers (via `input-helper.ps1`) |
 | POST | `/api/media` | Media keys: `playpause`, `next`, `prev`, `stop`, `mute`, `voldown`, `volup` |
 | GET | `/api/music/search?q=` | YouTube search; returns video results (id, title, channel, duration, thumbnail) |
-| POST | `/api/music/play` | `{ id, list? }`: open the video in Chrome on the PC (inside playlist/mix `list` when given) and click play (`music-play.ps1`); returns `{ started, detail }` |
-| GET | `/api/music/now` | What is playing in Chrome: `{ active, playing, status, title, artist, videoId, listId, position, duration, mix, upNext, canNext, canPrev, canSeek }`. `mix` is the YouTube mix/playlist queue (`id`, `title`, `items[{ id, title, channel, duration, current }]`, `upNext`). Position is extrapolated between Chrome's timeline updates |
+| POST | `/api/music/play` | `{ id, list?, index? }`: open the video in Chrome on the PC (inside playlist/mix `list` at queue position `index` when given) and click play (`music-play.ps1`); returns `{ started, detail }` |
+| GET | `/api/music/now` | What is playing in Chrome: `{ active, playing, status, title, artist, videoId, listId, position, duration, mix, upNext, canNext, canPrev, canSeek }`. `mix` is the queue actually rendered in YouTube's playlist panel (`id`, `title`, `items[{ id, title, channel, duration, index, current }]`, `upNext`), so the order matches what next/previous play; `null` when no playlist/queue panel is open. Position is extrapolated between Chrome's timeline updates |
 | POST | `/api/music/control` | `{ action }`: `toggle`, `play`, `pause`, `next`, `prev`, `seek` (with `position` seconds), `skip` (with `seconds`, ± relative) — sent to Chrome through SMTC (`yt-helper.ps1`) |
 | GET | `/api/app/latest` | In-app updater manifest from `app/manifest.json` |
 | GET | `/api/app/download` | Streams `app/pc-remote.apk` for the in-app updater |
@@ -116,7 +116,7 @@ This copies the APK to `app/pc-remote.apk` and rewrites `app/manifest.json` (`ve
 | `server.mjs` | HTTP server, auth, UDP discovery, app registry, process control, Chrome/power/music helpers, updater endpoints |
 | `input-helper.ps1` | Long-lived PowerShell helper that executes queued mouse/keyboard/type commands |
 | `music-play.ps1` | UIAutomation helper: waits for the YouTube tab, focuses Chrome and clicks the player |
-| `yt-helper.ps1` | Long-lived UIAutomation + SMTC helper: reads Chrome's YouTube address and media session, sends playback controls |
+| `yt-helper.ps1` | Long-lived UIAutomation + SMTC helper: reads Chrome's YouTube address, the rendered playlist queue and the media session, sends playback controls |
 | `start-pc-agent.cmd` | Starts the agent in a "PC Agent" console window |
 | `install-autostart.cmd` / `uninstall-autostart.cmd` | Manage the Startup shortcut |
 | `publish-apk.cmd` / `publish-apk.mjs` | Publish an APK build for the in-app updater |

@@ -1,7 +1,7 @@
 {
-  "versionCode": 8,
-  "versionName": "1.7.0",
-  "sha256": "59a6575458f854f26a9e4f19d7543f11a0c83e7a3422fd52584e4fe65b7df8f9",
-  "publishedAt": "2026-12-26T10:39:42Z",
-  "notes": "YouTube remote: Now playing card (play/pause, prev/next, ±10 s skip, drag to seek), Up next, and the Mix playlist queue with tap-to-play. Needs PC Remote Desktop 1.7.0."
+  "versionCode": 9,
+  "versionName": "1.7.1",
+  "sha256": "cd20112483b4b14477b108251cf077ce5edd4aeb7f49c148fe2be4ae424e9631",
+  "publishedAt": "2026-12-26T11:11:10Z",
+  "notes": "Mix playlist fix: the queue and Up next now come from the real YouTube playlist panel, so next/previous and the listed order match what YouTube plays. Needs PC Remote Desktop 1.7.1."
 }

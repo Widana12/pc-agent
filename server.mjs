@@ -14,7 +14,7 @@ const APP_APK_NAME = 'pc-remote.apk';
 const INPUT_HELPER = path.join(__dirname, 'input-helper.ps1');
 const MUSIC_PLAY_SCRIPT = path.join(__dirname, 'music-play.ps1');
 const YT_HELPER = path.join(__dirname, 'yt-helper.ps1');
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 const DISCOVERY_PORT = Number(process.env.PC_DISCOVERY_PORT) || 8788;
 const DISCOVERY_MAGIC = 'PCREMOTE_DISCOVER_V1';
 
@@ -534,12 +534,14 @@ public static class YtWin {
   return { title, tabs };
 }
 
-async function musicPlay(rawId, rawList) {
+async function musicPlay(rawId, rawList, rawIndex) {
   const id = String(rawId || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return { ok: false, error: 'Invalid video id' };
   const list = String(rawList || '').trim();
   if (list && !/^[A-Za-z0-9_-]{10,64}$/.test(list)) return { ok: false, error: 'Invalid playlist id' };
-  const url = `https://www.youtube.com/watch?v=${id}${list ? `&list=${encodeURIComponent(list)}` : ''}`;
+  const idx = Number(rawIndex);
+  const index = list && Number.isInteger(idx) && idx > 0 && idx <= 500 ? idx : 0;
+  const url = `https://www.youtube.com/watch?v=${id}${list ? `&list=${encodeURIComponent(list)}` : ''}${index ? `&index=${index}` : ''}`;
   const prev = await youtubeWindowState();
   const opened = await chromeOpenUrl(url);
   if (!opened.ok) return opened;
@@ -554,7 +556,7 @@ async function musicPlay(rawId, rawList) {
     });
   });
   const started = result.ok && result.stdout.endsWith('clicked');
-  return { ok: true, id, list, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
+  return { ok: true, id, list, index, url, started, detail: result.stdout || (result.ok ? '' : 'script failed') };
 }
 
 // ---- YouTube in Chrome: what's playing, queue and playback control ----
@@ -809,6 +811,53 @@ function anchorTimelineTarget(target) {
   ytTimeline.holdUntil = Date.now() + 1500;
 }
 
+// The real queue only exists in the YouTube page: the watch-page HTML returns a freshly generated
+// anonymous mix whose order does not match what next actually plays. yt-helper reads the rendered
+// playlist panel instead (Q command), cached briefly per track.
+let ytQueueCache = { key: '', at: 0, data: null };
+async function ytQueueInfo(videoId, listId) {
+  const key = `${videoId}|${listId}`;
+  const hit = ytQueueCache.key === key ? ytQueueCache : null;
+  if (hit && Date.now() - hit.at < (hit.data ? 12000 : 4000)) return hit.data;
+  let data = null;
+  try {
+    const q = await ytCommand('Q', 6000);
+    if (q && q.ok && Array.isArray(q.items) && q.items.length) data = q;
+  } catch {}
+  ytQueueCache = { key, at: Date.now(), data };
+  return data;
+}
+
+function buildMixFromQueue(queue, videoId, fallbackListId, fallbackTitle) {
+  if (!queue || !Array.isArray(queue.items)) return null;
+  const items = [];
+  for (const raw of queue.items) {
+    const id = String((raw && raw.id) || '');
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) continue;
+    items.push({
+      id,
+      title: String(raw.title || '').slice(0, 160),
+      channel: String(raw.channel || '').slice(0, 80),
+      duration: String(raw.duration || '').slice(0, 16),
+      index: Number(raw.index) || items.length + 1,
+      current: false,
+    });
+  }
+  if (!items.length) return null;
+  let currentIndex = items.findIndex((item) => item.id === videoId);
+  const hint = Number(queue.currentIndex);
+  if (currentIndex < 0 && Number.isInteger(hint) && hint >= 0 && hint < items.length) currentIndex = hint;
+  items.forEach((item, i) => { item.current = i === currentIndex; });
+  const next = currentIndex >= 0 ? items[currentIndex + 1] || null : null;
+  return {
+    id: String(queue.listId || fallbackListId || ''),
+    title: String(queue.title || fallbackTitle || '').slice(0, 160),
+    items,
+    currentIndex,
+    upNext: next ? { id: next.id, title: next.title, channel: next.channel, duration: next.duration, index: next.index } : null,
+  };
+}
+
 async function musicNow() {
   let state;
   try {
@@ -844,7 +893,9 @@ async function musicNow() {
     return { ok: true, active: false, playing: false };
   }
   const info = await ytPageInfo(yt.videoId, yt.listId);
-  const currentItem = info && info.mix ? info.mix.items[info.mix.currentIndex] : null;
+  const queue = await ytQueueInfo(yt.videoId, yt.listId);
+  const mix = buildMixFromQueue(queue, yt.videoId, yt.listId, info && info.mix ? info.mix.title : '');
+  const currentItem = mix && mix.currentIndex >= 0 ? mix.items[mix.currentIndex] : null;
   const duration = info && info.duration > 0 ? info.duration : (chrome && Number(chrome.duration) > 0 ? Number(chrome.duration) : 0);
   return {
     ok: true,
@@ -854,11 +905,11 @@ async function musicNow() {
     title: (info && info.title) || (currentItem && currentItem.title) || (chrome && chrome.title) || '',
     artist: (info && info.artist) || (currentItem && currentItem.channel) || (chrome && chrome.artist) || '',
     videoId: yt.videoId,
-    listId: (info && info.mix && info.mix.id) || yt.listId,
+    listId: (mix && mix.id) || yt.listId,
     position: Math.round(estimateTimelinePosition() * 100) / 100,
     duration,
-    mix: info ? info.mix : null,
-    upNext: info && info.mix ? info.mix.upNext : null,
+    mix,
+    upNext: mix ? mix.upNext : null,
     canNext: Boolean(chrome && chrome.canNext),
     canPrev: Boolean(chrome && chrome.canPrev),
     canSeek: Boolean(chrome && chrome.canSeek),
@@ -1156,7 +1207,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/music/play') {
       const body = await readJson(req);
-      const result = await musicPlay(body.id, body.list);
+      const result = await musicPlay(body.id, body.list, body.index);
       if (!result.ok) { reply(400, result); return; }
       log(`music play ${result.id}${result.list ? ` (list ${result.list})` : ''} (${result.started ? 'started' : 'opened only'}: ${result.detail || '?'})`);
       reply(200, result);
